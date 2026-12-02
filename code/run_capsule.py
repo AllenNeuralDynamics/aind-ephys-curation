@@ -239,7 +239,6 @@ def run() -> None:
         # UnitRefine (noise/mua/sua)
         n_units = len(analyzer.unit_ids)
         qm_ext = analyzer.get_extension("quality_metrics")
-        tm_ext = analyzer.get_extension("template_metrics")
 
         curation_outputs = {"total_units": n_units}
         curation_params["recording_name"] = recording_name
@@ -280,11 +279,6 @@ def run() -> None:
             logging.info(f"\tPassing default QC: {n_passing_qc} / {n_units}")
             curation_notes += f"Passing default QC: {n_passing_qc}/{n_units}"
             all_labels.append(default_qc_labels)
-
-        if tm_ext is None:
-            create_mock_results(recording_name, include_qc=False, include_classifier=True)
-            logging.info(f"No template metrics found for {recording_name}. Skipping unit classification")
-            continue
 
         # Unitrefine
         logging.info("\nUNITREFINE\n")
@@ -396,8 +390,12 @@ def run() -> None:
             )
             bombcell_labels = None
 
-        all_labels_df = pd.concat(all_labels, axis=1)
-        all_labels_df.to_csv(results_folder / f"unit_labels_{recording_name}.csv", index=False)
+        if len(all_labels) > 0:
+            all_labels_df = pd.concat(all_labels, axis=1)
+            all_labels_df.to_csv(results_folder / f"unit_labels_{recording_name}.csv", index=False)
+        else:
+            logging.info("No unit labels computed. Skipping unit_labels file")
+            curation_notes += "No unit labels computed\n"
 
         # Apply noise labels
         noise_strategy = curation_params.get("noise_strategy", "unitrefine")
