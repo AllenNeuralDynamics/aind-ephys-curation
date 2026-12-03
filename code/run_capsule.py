@@ -7,7 +7,6 @@ import os
 import sys
 import argparse
 import json
-import shutil
 from pathlib import Path
 import time
 import logging
@@ -85,6 +84,52 @@ def peak_ram_gb():
     except OSError:
         pass
     return None
+
+
+# the extensions the SLAy preset reads (templates only if template similarity is recomputed)
+SLAY_EXTENSIONS = ("templates", "template_similarity", "correlograms")
+
+
+def materialize_extensions(analyzer, extension_names):
+    """Load these extensions' arrays into memory (in place, nothing is saved).
+
+    The lazy analyzer leaves extension data as zarr arrays, which SLAy cannot compute
+    with (array arithmetic, one correlogram read per pair). These arrays are per unit
+    or per unit pair (MB to a few GB), unlike the per-spike ones, which stay on disk.
+    """
+    import zarr
+
+    for name in extension_names:
+        ext = analyzer.get_extension(name)
+        if ext is None:
+            continue
+        ext.data = {
+            key: value[:] if isinstance(value, zarr.Array) else value
+            for key, value in ext.data.items()
+        }
+
+
+def neural_merge_groups(neural_units, pairs):
+    """Merge groups from merge pairs: the connected components with 2+ units.
+
+    The same as SpikeInterface's ``resolve_merging_graph`` on a sorting holding only
+    ``neural_units`` (same groups, same order, units in ``neural_units`` order).
+    """
+    from scipy.sparse import lil_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    neural_units = np.asarray(neural_units)
+    index = {u: i for i, u in enumerate(neural_units)}
+    graph = lil_matrix((len(neural_units), len(neural_units)))
+    for u1, u2 in pairs:
+        graph[index[u1], index[u2]] = 1
+    n_components, labels = connected_components(graph, directed=False, return_labels=True)
+    groups = []
+    for component in range(n_components):
+        members = labels == component
+        if members.sum() > 1:
+            groups.append(list(neural_units[np.flatnonzero(members)]))
+    return groups
 
 
 def create_mock_results(recording_name, include_qc=True, include_classifier=True):
@@ -489,24 +534,8 @@ def run() -> None:
         else:
             noise_units = []
 
-        neural_analyzer_folder = None
-        if len(noise_units) > 0:
-            neural_units = [u for u in analyzer.unit_ids if u not in noise_units]
-            # The selected copy is written to scratch, not memory: with the lazy analyzer,
-            # its spike vector is written once and not read back. Its extensions (as
-            # selected from the analyzer's) hold arrays, which SLAy computes with
-            neural_analyzer_folder = scratch_folder / f"analyzer_neural_{recording_name}.zarr"
-            if neural_analyzer_folder.exists():
-                shutil.rmtree(neural_analyzer_folder)
-            analyzer_neural = analyzer.select_units(
-                unit_ids=neural_units, format="zarr", folder=neural_analyzer_folder
-            )
-        else:
-            # SLAy computes with the extensions' arrays, which the lazy analyzer leaves as
-            # zarr arrays: loaded again, not lazily, with extensions loaded when first used
-            # (SLAy reads templates, template similarity and correlograms)
-            analyzer_neural = si.load(postprocessed_folder, load_extensions=False)
-            neural_units = analyzer.unit_ids
+        noise_set = set(noise_units)
+        neural_units = [u for u in analyzer.unit_ids if u not in noise_set]
 
         # Apply auto-merging
         logging.info("\nSLAY\n")
@@ -514,11 +543,23 @@ def run() -> None:
         try:
             logging.info(f"Applying SLAy on neural units ({len(neural_units)}/{n_units})")
 
-            potential_merges = scur.compute_merge_unit_groups(
-                analyzer_neural,
+            # SLAy runs on the analyzer itself, not on a copy with the neural units selected:
+            # selecting copies the spike vector and every per-spike extension (several times
+            # the spike count in bytes; billions of spikes for a chronic sort). Its steps
+            # (template similarity, then the correlogram score) decide each pair on that
+            # pair's own data, and selecting units only takes the neural rows and columns, so
+            # the pairs between neural units and their groups are the same as on the copy.
+            materialize_extensions(analyzer, SLAY_EXTENSIONS)
+            slay_pairs = scur.compute_merge_unit_groups(
+                analyzer,
                 preset="slay",
-                steps_params=slay_params
+                steps_params=slay_params,
+                resolve_graph=False,
             )
+            neural_pairs = [
+                (u1, u2) for u1, u2 in slay_pairs if u1 not in noise_set and u2 not in noise_set
+            ]
+            potential_merges = neural_merge_groups(neural_units, neural_pairs)
             n_slay_merges = len(potential_merges)
             logging.info(f"\tSLAy found {len(potential_merges)} potential merges")
             curation_notes += f"SLAy found {len(potential_merges)} potential merges\n"
@@ -527,15 +568,9 @@ def run() -> None:
             potential_merges = []
             n_slay_merges = None
 
-        # Peak so far: the neural units' selection and SLAy are the largest steps
         peak_ram = peak_ram_gb()
         if peak_ram is not None:
             logging.info(f"\tPeak RAM so far: {peak_ram:.1f} GB")
-
-        # Free the selected copy (memory and scratch)
-        del analyzer_neural
-        if neural_analyzer_folder is not None:
-            shutil.rmtree(neural_analyzer_folder, ignore_errors=True)
 
         with open(results_folder / f"unit_merges_{recording_name}.json", mode="w") as f:
             json.dump(check_json(potential_merges), f)
